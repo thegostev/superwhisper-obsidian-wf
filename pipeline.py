@@ -24,6 +24,7 @@ from config import (
     FOLDERS,
     HEARTBEAT_FILE,
     MAX_RETRIES,
+    MIN_AUDIO_DURATION_S,
     STATE_FILE,
     SUPERWHISPER_ACCEPT_TIMEOUT,
     SUPERWHISPER_AUTO_RELAUNCH,
@@ -33,6 +34,7 @@ from config import (
     SUPERWHISPER_RELAUNCH_COOLDOWN,
     SUPERWHISPER_TIMEOUT,
 )
+from media_preflight import MediaPreflightError, MediaTooShortError, preflight_media
 from superwhisper_client import Segment, superwhisper_lock
 
 TIMESTAMP_FORMAT = "%y-%m-%d %H.%M"
@@ -76,8 +78,15 @@ _heartbeat_in_flight: dict | None = None
 
 # CB-21 (LAG-807): per-file status while an attempt is running. Persisted at
 # attempt start, so a crash inside the wait leaves a truthful attempt count.
-# Not "complete"/"failed_permanent", so discovery re-queues an abandoned attempt.
+# Not terminal, so discovery re-queues an abandoned attempt.
 STATUS_IN_PROGRESS = "in_progress"
+
+# STB-10 (LAG-916): a clip below the minimum audio duration is recorded as
+# ``ignored`` — deliberately terminal, because re-queueing a 1 s JPR stub every
+# scan cycle is the bug this status exists to prevent. Discovery treats it
+# like the other terminal statuses; redrive can still force the path.
+STATUS_IGNORED = "ignored"
+TERMINAL_STATUSES = frozenset({"complete", "failed_permanent", STATUS_IGNORED})
 
 # HB-14 (LAG-814): last iCloud placeholder count {"total", "by_date_dir"}; None until first count.
 _heartbeat_icloud_placeholders: dict | None = None
@@ -1583,6 +1592,13 @@ OUTCOME_SUCCESS = "success"
 # dependency-down signal — Superwhisper is fine, the disk is not — so it resets
 # the breaker streak like any other non-dependency outcome.
 OUTCOME_INSUFFICIENT_DISK = "insufficient_disk"
+# LAG-914: media preflight refused the source before any Superwhisper call.
+# ``source_corrupt`` is a moov-less / truncated capture; ``source_missing`` is
+# an absent or unreadable file; ``ignored`` is a too-short clip (STB-10). None
+# of them is a dependency signal — Superwhisper was never involved.
+OUTCOME_SOURCE_CORRUPT = "source_corrupt"
+OUTCOME_SOURCE_MISSING = "source_missing"
+OUTCOME_IGNORED = "ignored"
 # CB-12: outcome classes that signal a down dependency. Each drives its own
 # identical-outcome streak; switching between them restarts the streak.
 DEPENDENCY_DOWN_OUTCOMES = frozenset({OUTCOME_TIMEOUT, OUTCOME_NOT_ACCEPTING})
@@ -1596,13 +1612,18 @@ def classify_outcome(error: BaseException) -> str:
     subclass), TimeoutError → "timeout" (poll deadline or abandoned stub),
     PermanentFileError → "permanent" (LLM refused the contract; not a
     dependency signal), everything else → "transient".
+
+    A ``PermanentFileError`` converted from a media-preflight refusal carries
+    that refusal's class (``source_corrupt`` / ``source_missing``) as an
+    ``outcome`` attribute; it is returned instead of the generic "permanent"
+    so the state says why the source was refused (LAG-914).
     """
     if isinstance(error, SuperwhisperNotAcceptingError):
         return OUTCOME_NOT_ACCEPTING
     if isinstance(error, TimeoutError):
         return OUTCOME_TIMEOUT
     if isinstance(error, PermanentFileError):
-        return OUTCOME_PERMANENT
+        return getattr(error, "outcome", OUTCOME_PERMANENT)
     return OUTCOME_TRANSIENT
 
 
@@ -2003,6 +2024,18 @@ def parse_superwhisper_output(raw_output: str) -> tuple[str, str, str]:
     return category, filename, analysis
 
 
+def _media_preflight_failure(error: MediaPreflightError) -> PermanentFileError:
+    """LAG-914: carry a preflight refusal's outcome onto the permanent error.
+
+    The existing ``PermanentFileError`` handler records ``failed_permanent``;
+    ``classify_outcome`` reads the attached ``outcome`` so the state names
+    ``source_corrupt`` or ``source_missing`` instead of a generic "permanent".
+    """
+    failure = PermanentFileError(str(error))
+    failure.outcome = error.outcome  # type: ignore[attr-defined]
+    return failure
+
+
 def _recovery_for_record(error: BaseException, previous: dict | None, attempt: int) -> dict | None:
     """LAG-805: the ``recovery`` value a failed state record stores.
 
@@ -2088,8 +2121,21 @@ def _run_attempt(
     processed = state["processed"]
     expected_duration_ms: int | None = None
     try:
+        # LAG-914: media preflight before ANY Superwhisper call (the mode
+        # switch and idle wait are calls too). A moov-less capture or missing
+        # file is permanently refused; a below-minimum clip becomes ``ignored``
+        # (STB-10). A healthy atom table also yields the duration R3/R6 need,
+        # so afinfo runs only when the table cannot supply it.
+        try:
+            media = preflight_media(file_path, min_duration_s=MIN_AUDIO_DURATION_S)
+        except MediaPreflightError as exc:
+            if isinstance(exc, MediaTooShortError):
+                raise
+            raise _media_preflight_failure(exc) from exc
         # R3+R6: compute source audio duration for correlation + scaled poll budget.
-        expected_duration_ms = get_audio_duration_ms(file_path)
+        expected_duration_ms = media.duration_ms
+        if expected_duration_ms is None:
+            expected_duration_ms = get_audio_duration_ms(file_path)
         if expected_duration_ms:
             print(f"   📏 Source audio duration: {expected_duration_ms} ms", flush=True)
 
@@ -2172,6 +2218,21 @@ def _run_attempt(
             "attempt_budget_s": budget,  # CB-22: priced at attempt start like every attempt
         }
         record_attempt_result(state, outcome)
+    except MediaTooShortError as e:
+        # STB-10 (LAG-916): below the minimum duration is not a Superwhisper
+        # attempt — no handoff happened, so the circuit-breaker streak is not
+        # touched (an ``ignored`` stub between two timeouts must not hide a
+        # dependence) and the status is terminal so discovery stops re-queueing.
+        print(f"   ⏭️  Ignoring {Path(file_path).name}: {e}", flush=True)
+        processed[file_path] = {
+            "status": STATUS_IGNORED,
+            "error": str(e),
+            "processed_at": _now_local().isoformat(),
+            "attempts": attempts,
+            "duration_ms": e.duration_ms,
+            "outcome": OUTCOME_IGNORED,
+            "attempt_budget_s": budget,
+        }
     except PermanentFileError as e:
         outcome = classify_outcome(e)
         print(f"   🛑 Permanent error for {Path(file_path).name}: {e}", flush=True)

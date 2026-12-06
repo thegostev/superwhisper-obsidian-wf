@@ -38,7 +38,7 @@ class _Crash(BaseException):
 
 
 @pytest.fixture(autouse=True)
-def isolated_files(tmp_path, monkeypatch):
+def isolated_files(tmp_path, monkeypatch, skip_media_preflight):
     monkeypatch.setattr(pipeline, "STATE_FILE", str(tmp_path / "state.json"))
     monkeypatch.setattr(pipeline, "HEARTBEAT_FILE", str(tmp_path / "heartbeat.json"))
     pipeline._heartbeat_last_write = 0.0

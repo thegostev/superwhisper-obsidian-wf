@@ -22,6 +22,11 @@ GIB = 1024**3
 Usage = namedtuple("usage", "total used free")
 
 
+@pytest.fixture(autouse=True)
+def _skip_media_preflight(skip_media_preflight):
+    """Placeholder audio bytes: bypass the LAG-914 atom parser."""
+
+
 def use_free(monkeypatch, free_bytes):
     """Make every filesystem report the same free space."""
     monkeypatch.setattr(

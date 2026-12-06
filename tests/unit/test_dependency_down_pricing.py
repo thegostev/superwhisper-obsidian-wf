@@ -77,7 +77,7 @@ def clock():
 
 
 @pytest.fixture(autouse=True)
-def budgets(monkeypatch):
+def budgets(monkeypatch, skip_media_preflight):
     monkeypatch.setattr(pipeline, "SUPERWHISPER_TIMEOUT", _FULL)
     monkeypatch.setattr(pipeline, "DEPENDENCY_DOWN_ATTEMPT_TIMEOUT", _FAST)
 

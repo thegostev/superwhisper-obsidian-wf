@@ -128,6 +128,14 @@ happens inside Superwhisper; this module is the bridge.
   happens and the attempt is recorded `failed_retry` with
   `outcome=insufficient_disk` — never `failed_permanent`, because the remedy is
   external to the file.
+- **Media preflight (LAG-914)**: before the free-space gate and any
+  Superwhisper call, `media_preflight.preflight_media()` parses the source's
+  MP4 atom table in pure Python (headers only; 32/64-bit sizes). A missing or
+  unreadable file is `failed_permanent` with `outcome=source_missing`; a file
+  with no `moov` atom or a truncated table is `failed_permanent` with
+  `outcome=source_corrupt`; a clip whose known duration is below
+  `min_audio_duration_s` (default 2 s) is status `ignored` (STB-10) — terminal,
+  never re-queued, and never counted as a Superwhisper attempt.
 
 **Output contract** (defined in Custom Mode prompt):
 ```

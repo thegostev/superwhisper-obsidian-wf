@@ -158,6 +158,12 @@ MAX_FILES_PER_CYCLE: int = _cfg.get("max_files_per_cycle", 5)
 # failed with Errno 28.
 DISK_MIN_FREE_GB: float = float(_cfg.get("disk_min_free_gb", 5))
 
+# Media preflight (LAG-914, LAG-916): clips whose duration is known to be
+# below this many seconds are recorded as ``ignored`` and never handed to
+# Superwhisper — a 1 s JPR connectivity stub must not consume a queue slot.
+# 0 disables the duration gate; the moov-atom check is always on for m4a.
+MIN_AUDIO_DURATION_S: float = float(_cfg.get("min_audio_duration_s", 2))
+
 # iCloud placeholder preflight (LAG-813, spec IC-*): before each scan, run
 # `brctl download` on `.<name>.m4a.icloud` stubs inside the scan window so
 # recordings still in iCloud land on disk instead of sitting invisible.

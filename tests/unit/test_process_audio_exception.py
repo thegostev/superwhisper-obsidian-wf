@@ -8,11 +8,18 @@ change retry/permanent behaviour.
 from datetime import datetime
 from unittest.mock import patch
 
+import pytest
+
 from config import MAX_RETRIES
 from pipeline import PermanentFileError, process_audio
 
 _FAKE_PATH = "/fake/path/2026-05-01/12-00-00.m4a"
 _FAKE_TS = datetime(2026, 5, 1, 12, 0, 0)
+
+
+@pytest.fixture(autouse=True)
+def _skip_media_preflight(skip_media_preflight):
+    """Synthetic audio paths: bypass the LAG-914 atom parser."""
 
 
 def _run(state):

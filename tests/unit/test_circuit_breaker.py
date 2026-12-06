@@ -38,7 +38,7 @@ _NOW = 1_000_000.0
 
 
 @pytest.fixture(autouse=True)
-def fresh_circuit_state():
+def fresh_circuit_state(skip_media_preflight):
     """Reset the circuit breaker's cached heartbeat fields between tests."""
     pipeline._heartbeat_dependency_down = False
     pipeline._heartbeat_last_outcome = None
