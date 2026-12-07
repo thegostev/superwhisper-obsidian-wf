@@ -51,6 +51,25 @@ os.environ["SWOWF_CONFIG_PATH"] = str(_TEST_CONFIG_PATH)
 
 
 @pytest.fixture
+def skip_media_preflight(monkeypatch):
+    """Bypass the real MP4 atom parser for tests that use synthetic audio.
+
+    LAG-914 made ``process_audio`` run a real media preflight before any
+    Superwhisper call. Unit tests that hand it a fake path or placeholder bytes
+    and care about other behaviour opt out explicitly here; the parser itself
+    and the preflight wiring are covered by ``tests/test_media_preflight.py``.
+    """
+    import pipeline
+    from media_preflight import MediaInfo
+
+    monkeypatch.setattr(
+        pipeline,
+        "preflight_media",
+        lambda *_a, **_k: MediaInfo(duration_ms=None, has_moov=True),
+    )
+
+
+@pytest.fixture
 def tmp_output_dir(tmp_path):
     """Temporary directory structure mimicking Obsidian vault output.
 

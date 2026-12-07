@@ -30,6 +30,7 @@ from pipeline import (
     OSLO_TZ,
     SALVAGE_PASS_EVERY_N_CYCLES,
     STARTUP_GAP_THRESHOLD_S,
+    TERMINAL_STATUSES,
     TIMESTAMP_FORMAT,
     FatalAPIError,
     _now_local,
@@ -110,7 +111,7 @@ def _iter_unprocessed_audio(watch_folder, state):
         for fp in Path(folder_path).glob("*.m4a"):
             if ".icloud" in (file_path := str(fp)) or ".tmp" in file_path or fp.name.startswith("."):
                 continue
-            if state.get("processed", {}).get(file_path, {}).get("status") in ("complete", "failed_permanent"):
+            if state.get("processed", {}).get(file_path, {}).get("status") in TERMINAL_STATUSES:
                 continue
             yield file_path
 
@@ -118,9 +119,7 @@ def _iter_unprocessed_audio(watch_folder, state):
 def _pending_paths(state) -> set[str]:
     """Queued state entries plus not-yet-terminal audio in the scan window."""
     processed = state.get("processed", {})
-    pending = {
-        path for path, record in processed.items() if record.get("status") not in ("complete", "failed_permanent")
-    }
+    pending = {path for path, record in processed.items() if record.get("status") not in TERMINAL_STATUSES}
     pending.update(_iter_unprocessed_audio(WATCH_FOLDER, state))
     return pending
 

@@ -20,7 +20,7 @@ _GOOD_OUTPUT = f"{CATEGORY_HEADER} DEFAULT\nFILENAME: Sync\n\nBody text."
 
 
 @pytest.fixture(autouse=True)
-def isolated_files(tmp_path, monkeypatch):
+def isolated_files(tmp_path, monkeypatch, skip_media_preflight):
     monkeypatch.setattr(pipeline, "STATE_FILE", str(tmp_path / "state.json"))
     monkeypatch.setattr(pipeline, "HEARTBEAT_FILE", str(tmp_path / "heartbeat.json"))
     monkeypatch.setattr(pipeline, "get_audio_duration_ms", lambda _path: None)

@@ -87,6 +87,12 @@ max_retries: 3
 # handing off; Superwhisper wrote a truncated output.wav with no meta.json.
 disk_min_free_gb: 5
 
+# Media preflight (LAG-914): an m4a source must have a moov atom before any
+# Superwhisper call. Clips whose duration is known to be below this many
+# seconds are recorded as `ignored` instead of burning a queue slot on a JPR
+# connectivity stub. 0 disables the duration gate; the atom check stays on.
+min_audio_duration_s: 2
+
 # Circuit breaker (LAG-801): after this many identical consecutive timeout
 # attempt outcomes with no completion in between, the daemon sets a
 # dependency_down flag (state + heartbeat) and sends one notification per

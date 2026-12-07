@@ -44,7 +44,7 @@ _K = 3
 
 
 @pytest.fixture(autouse=True)
-def isolated(tmp_path, monkeypatch):
+def isolated(tmp_path, monkeypatch, skip_media_preflight):
     """Keep every test away from real state, heartbeat, Superwhisper and Notification Center."""
     monkeypatch.setattr(pipeline, "STATE_FILE", str(tmp_path / "state.json"))
     monkeypatch.setattr(pipeline, "HEARTBEAT_FILE", str(tmp_path / "heartbeat.json"))

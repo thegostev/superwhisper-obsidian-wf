@@ -37,6 +37,11 @@ _FAKE_TS = datetime(2026, 10, 7, 8, 32, 0)
 _TRANSCRIPT = "Speaker 1: Let's go through the rollout plan for the gateway."
 
 
+@pytest.fixture(autouse=True)
+def _skip_media_preflight(skip_media_preflight):
+    """Synthetic audio paths: bypass the LAG-914 atom parser."""
+
+
 def _write_recording(recordings_dir: Path, name: str, mtime_offset: float, meta: dict) -> Path:
     rec_dir = recordings_dir / name
     rec_dir.mkdir(parents=True)

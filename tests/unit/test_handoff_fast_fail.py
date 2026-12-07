@@ -91,7 +91,7 @@ def recordings_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def fresh_heartbeat_cache():
+def fresh_heartbeat_cache(skip_media_preflight):
     pipeline._heartbeat_dependency_down = False
     pipeline._heartbeat_last_outcome = None
     yield
