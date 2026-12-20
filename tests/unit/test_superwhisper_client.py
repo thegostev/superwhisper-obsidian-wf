@@ -50,7 +50,15 @@ def _fake_run(recordings_dir: Path, meta: dict, commands: list[list[str]]):
         if cmd[:1] == ["open"] and cmd[-1:] == ["Superwhisper"]:
             session = recordings_dir / "session-1"
             session.mkdir()
-            (session / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            meta_path = session / "meta.json"
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            # The fake handoff completes one virtual second after it started.
+            # Stamp BOTH files from that clock, rather than relying on the
+            # kernel's mtime resolution or clock to order them after `since`.
+            pipeline.time.sleep(1.0)
+            timestamp = pipeline.time.time()
+            os.utime(meta_path, (timestamp, timestamp))
+            os.utime(session, (timestamp, timestamp))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     return fake_run
@@ -66,6 +74,25 @@ def _lock_is_held(lock_path: Path) -> bool:
         return True
 
 
+class FakeClock:
+    """One virtual timeline for the client and pipeline; never sleep in real time."""
+
+    def __init__(self) -> None:
+        # Keep the virtual clock deliberately ahead of OS filesystem time so
+        # forgetting to stamp a fake recording cannot accidentally pass.
+        self.epoch = time.time() + 60.0
+        self.elapsed = 0.0
+
+    def time(self) -> float:
+        return self.epoch + self.elapsed
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+    def sleep(self, seconds: float) -> None:
+        self.elapsed += seconds
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     recordings = tmp_path / "recordings"
@@ -74,13 +101,15 @@ def env(tmp_path, monkeypatch):
     audio.write_bytes(b"fake audio")
 
     monkeypatch.setattr(pipeline, "SUPERWHISPER_RECORDINGS_DIR", str(recordings))
-    monkeypatch.setattr(pipeline, "SUPERWHISPER_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(pipeline, "SUPERWHISPER_POLL_INTERVAL", 3.0)
     monkeypatch.setattr(pipeline, "SUPERWHISPER_ACCEPT_TIMEOUT", 600)
     monkeypatch.setattr(pipeline, "SUPERWHISPER_MODE_KEY", "test-mode-key")
-    monkeypatch.setattr(pipeline.time, "sleep", lambda *_a: None)
+    clock = FakeClock()
+    monkeypatch.setattr(pipeline, "time", clock)
+    monkeypatch.setattr(superwhisper_client, "time", clock)
     monkeypatch.setattr(pipeline, "get_audio_duration_ms", lambda _path: AUDIO_DURATION_MS)
     monkeypatch.setattr(superwhisper_client, "_read_mode_name", lambda _key: "Podcast")
-    return SimpleNamespace(recordings=recordings, audio=audio, tmp=tmp_path)
+    return SimpleNamespace(recordings=recordings, audio=audio, tmp=tmp_path, clock=clock)
 
 
 # --- contract / happy path ----------------------------------------------------
@@ -152,14 +181,27 @@ def test_timeout_budget_is_honoured(env, monkeypatch):
         analyze_file(env.audio, mode_key="podcast", timeout=0, lock_path=env.tmp / "shared.lock")
 
 
+def test_missing_session_uses_virtual_accept_window(env, monkeypatch):
+    """A broken fake handoff fails in virtual time, not after ten real minutes."""
+    monkeypatch.setattr(
+        pipeline.subprocess, "run", lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="", stderr="")
+    )
+    started = env.clock.monotonic()
+
+    with pytest.raises(pipeline.SuperwhisperNotAcceptingError, match="within 600s of handoff"):
+        analyze_file(env.audio, mode_key="podcast", lock_path=env.tmp / "shared.lock")
+
+    assert env.clock.monotonic() - started == pytest.approx(pipeline.MODE_SWITCH_SETTLE_SECONDS + 600)
+
+
 def test_timeout_budget_covers_lock_wait(env):
     """A held lock consumes the caller's budget and raises a typed, named error."""
     lock_path = env.tmp / "shared.lock"
     with superwhisper_lock(lock_path):
-        started = time.monotonic()
+        started = env.clock.monotonic()
         with pytest.raises(SuperwhisperBusyError, match=r"waiting for the Superwhisper lock .*shared\.lock"):
             analyze_file(env.audio, mode_key="podcast", timeout=0.3, lock_path=lock_path)
-        assert time.monotonic() - started >= 0.3
+        assert env.clock.monotonic() - started >= 0.3
 
 
 def test_proof_of_life_extension_is_capped_at_caller_budget(env, monkeypatch):
