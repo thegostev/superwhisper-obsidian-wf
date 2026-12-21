@@ -11,8 +11,8 @@ dependencies = [
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=5.0",
-    "ruff==0.17.5",
-    "mypy==2.4.1",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
     "types-PyYAML",
     "pip-audit",
     "vulture",
