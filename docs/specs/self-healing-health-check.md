@@ -321,6 +321,8 @@ Post-mortem 2026-11-03, recommendation P0-1. Both the daemon and the watchdog ar
 - **SUP-6** The committed plist template MUST be a system-domain LaunchDaemon with `RunAtLoad`, `StartInterval` 60, and NO `KeepAlive` (an instant infinite loop on a run-once script), run `/usr/bin/python3` with stdlib only, pass the label, heartbeat, and status paths explicitly, and set `HOME` to the console user's home (a LaunchDaemon's `HOME` otherwise defaults to `/var/root`). Installation requires root, so it is a manual deployment step.
 - **SUP-7** `--dry-run` MUST observe and report without notifying or writing the status file. A failed console-user or `launchctl` probe MUST exit 3 without alerting: an unreadable probe is not evidence of absence.
 
+- **SUP-8** The supervisor MUST independently check the watchdog registration in the same GUI domain and its persisted `last_run_at` (numeric Unix seconds, not mtime or process state). The nested schema-1 status object MUST record registration, age, state, grace and incident information without changing existing transcriber fields. A loaded watchdog with a tick at least 900 s old is stale; absent registration or missing/invalid tick evidence requires 900 s of continuous failure observations. A new observation window (first tick, GUI change, resumed maintenance, clock rollback or gap over 180 s) MUST allow 360 s for a periodic watchdog invocation. The four-hour maintenance sentinel suppresses watchdog alerts without being removed. No console user is handled by SUP-3, not a second watchdog notification. Notify at most once until a healthy watchdog observation clears the incident. The supervisor MUST NOT repair the watchdog or depend on an external agent.
+
 ---
 
 ## Traceability
@@ -408,6 +410,7 @@ Every requirement in this document has a row naming the test or review that veri
 | SUP-2 | `tests/unit/test_supervisor.py` — `TestParseConsoleUser`, `TestClassify`, `TestHeartbeatAge` (four states, threshold boundary, missing/clamped heartbeat) |
 | SUP-3, SUP-4 | `tests/unit/test_supervisor.py` — `TestAbsenceDecision` (two-check threshold, shared counter across absence states, fire-once, recovery reset, new-episode re-alert), `TestRunTick.test_two_absences_write_status_and_alert_once` |
 | SUP-5 | `tests/unit/test_supervisor.py` — `TestStateFile` (missing/corrupt tolerated, atomic round-trip), `TestRunTick` (status fields, healthy clears `alerting`) |
+| SUP-8 | `tests/unit/test_supervisor.py` — `TestWatchdogObservation` |
 | SUP-7 | `tests/unit/test_supervisor.py` — `TestRunTick.test_dry_run_neither_notifies_nor_writes`, `test_probe_failure_is_an_internal_error_without_alert` |
 
 ## References

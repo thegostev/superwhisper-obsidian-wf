@@ -184,6 +184,10 @@ class TestRunTick:
             str(tmp_path / "supervisor.json"),
             "--label",
             "com.alex.transcriber",
+            "--watchdog-state",
+            str(tmp_path / "watchdog.json"),
+            "--pause-sentinel",
+            str(tmp_path / "pause"),
         ]
         if dry_run:
             args.append("--dry-run")
@@ -282,3 +286,132 @@ class TestSupervisorTemplate:
         log = template["StandardOutPath"]
         assert "superwhisper-transcriber" in log
         assert template["StandardErrorPath"] == log
+
+
+class TestWatchdogObservation:
+    @staticmethod
+    def tick(previous, now, *, loaded=True, age=10, paused=False, uid=501):
+        return supervisor.decide_watchdog(previous, uid, loaded, age, paused, now)
+
+    def test_registered_periodic_watchdog_is_healthy(self):
+        result = self.tick({}, 1000)
+        assert result["state"] == "HEALTHY"
+        assert not result["notify"]
+
+    @pytest.mark.parametrize(
+        ("loaded", "age", "state"),
+        [
+            (False, 10, "ABSENT"),
+            (True, None, "NO_VALID_TICK"),
+        ],
+    )
+    def test_missing_evidence_requires_15_minutes(self, loaded, age, state):
+        result = {}
+        for now in range(1000, 1900, 60):
+            result = self.tick(result, now, loaded=loaded, age=age)
+            assert result["state"] == state
+            assert not result["notify"]
+        result = self.tick(result, 1900, loaded=loaded, age=age)
+        assert result["notify"] and result["alerting"]
+        assert not self.tick(result, 1960, loaded=loaded, age=age)["notify"]
+
+    def test_stale_timestamp_alerts_once_and_recovery_rearms(self):
+        result = {}
+        for now in range(1000, 1900, 60):
+            result = self.tick(result, now, age=now - 1000)
+            assert not result["notify"]
+        result = self.tick(result, 1900, age=900)
+        assert result["notify"]
+        assert not self.tick(result, 1960, age=960)["notify"]
+        recovered = self.tick(result, 2020, age=0)
+        assert not recovered["alerting"]
+        for now in range(2080, 2920, 60):
+            recovered = self.tick(recovered, now, age=now - 2020)
+        assert self.tick(recovered, 2920, age=900)["notify"]
+
+    def test_startup_sleep_and_maintenance_grace(self):
+        result = self.tick({}, 1000, age=1000)
+        assert not result["notify"]
+        for now in range(1060, 1360, 60):
+            result = self.tick(result, now, age=1000)
+            assert not result["notify"]
+        assert self.tick(result, 1360, age=1000)["notify"]
+        result = self.tick(result, 5000, age=4000)
+        assert not result["notify"]
+        assert result["grace_until"] == 5360
+        result = self.tick(result, 5060, age=4000, paused=True)
+        assert result["state"] == "PAUSED"
+        result = self.tick(result, 5120, age=4000)
+        assert not result["notify"]
+        assert result["grace_until"] == 5480
+
+    def test_no_console_does_not_duplicate_daemon_absence_alert(self):
+        result = self.tick({}, 1000, uid=None, loaded=None, age=None)
+        assert result["state"] == "NO_CONSOLE_USER"
+        assert not result["notify"]
+
+    def test_pause_retains_incident_until_healthy(self):
+        previous = {"alerting": True}
+        result = self.tick(previous, 1000, paused=True, age=1000)
+        assert result["alerting"] and not result["notify"]
+        assert not self.tick(result, 1060, age=0)["alerting"]
+
+    @pytest.mark.parametrize("value", [None, True, "900", float("nan"), float("inf"), 1001, -1])
+    def test_invalid_last_run_is_not_healthy(self, tmp_path, value):
+        path = tmp_path / "wd.json"
+        path.write_text(json.dumps({"last_run_at": value}))
+        assert supervisor.watchdog_tick_age(str(path), 1000) is None
+
+    def test_timestamp_not_mtime(self, tmp_path):
+        path = tmp_path / "wd.json"
+        path.write_text(json.dumps({"last_run_at": 100}))
+        os.utime(path, (1000, 1000))
+        assert supervisor.watchdog_tick_age(str(path), 1000) == 900
+
+    def test_pause_expires_without_removal(self, tmp_path):
+        path = tmp_path / "pause"
+        path.touch()
+        os.utime(path, (1000, 1000))
+        assert supervisor.watchdog_paused(str(path), 1000 + 4 * 3600)
+        assert not supervisor.watchdog_paused(str(path), 1001 + 4 * 3600)
+        assert path.exists()
+
+    def test_template_uses_explicit_watchdog_paths(self):
+        args = plistlib.loads(TEMPLATE.read_bytes())["ProgramArguments"]
+        assert args[args.index("--watchdog-label") + 1] == "com.alex.transcriber.watchdog"
+        assert args[args.index("--watchdog-state") + 1] == "__HOME__/.superwhisper_transcriber_watchdog.json"
+        assert args[args.index("--pause-sentinel") + 1] == "__HOME__/.superwhisper_transcriber_watchdog.pause"
+
+    def test_tick_records_watchdog_independently_and_sends_one_alert(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(supervisor, "read_console_user", lambda: ({"name": "alex", "uid": 501}, None))
+        loaded = {"com.alex.transcriber": True, supervisor.DEFAULT_WATCHDOG_LABEL: False}
+        monkeypatch.setattr(supervisor, "probe_job_loaded", lambda uid, label: loaded[label])
+        monkeypatch.setattr(supervisor, "heartbeat_age", lambda path, now=None: 10.0)
+        sent = []
+        monkeypatch.setattr(supervisor, "notify", lambda title, message: sent.append(message) or True)
+        now = 1000
+        monkeypatch.setattr(supervisor.time, "time", lambda: now)
+        wd = tmp_path / "wd.json"
+        status_path = tmp_path / "status.json"
+        args = ["--state", str(status_path), "--watchdog-state", str(wd), "--pause-sentinel", str(tmp_path / "pause")]
+        for tick in range(1000, 1961, 60):
+            now = tick
+            assert supervisor.main(args) == 0
+        status = json.loads(status_path.read_text())
+        assert status["state"] == "HEALTHY" and not status["alerting"]
+        assert status["watchdog"]["state"] == "ABSENT" and status["watchdog"]["alerting"]
+        assert len(sent) == 1 and supervisor.DEFAULT_WATCHDOG_LABEL in sent[0]
+        loaded[supervisor.DEFAULT_WATCHDOG_LABEL] = True
+        now += 60
+        wd.write_text(json.dumps({"last_run_at": now}))
+        assert supervisor.main(args) == 0
+        assert not json.loads(status_path.read_text())["watchdog"]["alerting"]
+
+    def test_probe_error_is_not_absence(self, monkeypatch):
+        import subprocess
+
+        monkeypatch.setattr(
+            supervisor.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1, "", "Permission denied")
+        )
+        with pytest.raises(RuntimeError, match="Permission denied"):
+            supervisor.probe_job_loaded(501, "watchdog")

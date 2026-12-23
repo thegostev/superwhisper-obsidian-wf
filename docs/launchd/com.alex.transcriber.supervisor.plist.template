@@ -26,8 +26,8 @@
     ~/Documents is subject to TCC, and at boot no prompt can be shown. Either
     install a copy of supervisor.py outside the protected tree and point
     ProgramArguments at it, or grant Full Disk Access to /usr/bin/python3.
-    The supervisor only reads the heartbeat file and ~/.superwhisper_transcriber_supervisor.json,
-    so /usr/local/libexec/superwhisper/ is the recommended install location.
+    The supervisor reads heartbeat, watchdog state and maintenance sentinel, and writes status;
+    use a root-owned, non-user-writable /usr/local/libexec/superwhisper/ install location.
 
     The status file is ~/.superwhisper_transcriber_supervisor.json (SUP-5).
 -->
@@ -44,6 +44,12 @@
         <string>com.alex.transcriber</string>
         <string>--heartbeat</string>
         <string>__HOME__/.superwhisper_transcriber_heartbeat.json</string>
+        <string>--watchdog-label</string>
+        <string>com.alex.transcriber.watchdog</string>
+        <string>--watchdog-state</string>
+        <string>__HOME__/.superwhisper_transcriber_watchdog.json</string>
+        <string>--pause-sentinel</string>
+        <string>__HOME__/.superwhisper_transcriber_watchdog.pause</string>
         <string>--state</string>
         <string>__HOME__/.superwhisper_transcriber_supervisor.json</string>
     </array>

@@ -145,10 +145,15 @@ It only observes; it never tries to run Superwhisper headless. Every 60 seconds 
 | `LOADED_STALE` | The job is loaded, but its heartbeat is missing or older than 10 minutes |
 | `HEALTHY` | The job is loaded and its heartbeat is fresh |
 
+The same supervisor separately monitors the watchdog's GUI-domain registration and its persisted `last_run_at`. An outage after 15 minutes raises one notification and remains recorded in the nested `watchdog` status until a healthy observation. Startup, sleep and maintenance (a four-hour pause sentinel, with a six-minute resumption grace) do not trigger immediate watchdog alerts. No external gateway or Hermes integration is needed.
+
 Two consecutive `NO_CONSOLE_USER`/`ABSENT` checks raise one notification; it is not repeated until the state recovers. Install with root (see the template header for the TCC caveat about running a script from a protected folder):
 
 ```bash
-# Fill in __REPO__ and __HOME__ first.
+# First install supervisor.py in a root-owned, non-user-writable directory
+# (e.g. /usr/local/libexec/superwhisper); never execute a user-writable checkout as root.
+# Render __REPO__ to that directory, __HOME__ to the target user's home,
+# and ensure the log directory already exists.
 sudo cp docs/launchd/com.alex.transcriber.supervisor.plist.template \
   /Library/LaunchDaemons/com.alex.transcriber.supervisor.plist
 sudo chown root:wheel /Library/LaunchDaemons/com.alex.transcriber.supervisor.plist
