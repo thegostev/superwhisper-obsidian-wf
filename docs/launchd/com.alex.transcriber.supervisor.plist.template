@@ -24,12 +24,13 @@
 
     TCC (same grant as WD-13): a system daemon reading a script under
     ~/Documents is subject to TCC, and at boot no prompt can be shown. Either
-    install a copy of supervisor.py outside the protected tree and point
-    ProgramArguments at it, or grant Full Disk Access to /usr/bin/python3.
+    install a root-owned copy of supervisor.py outside the protected tree and
+    point ProgramArguments at that copy; do not run a user-writable checkout as root.
     The supervisor reads heartbeat, watchdog state and maintenance sentinel, and writes status;
     use a root-owned, non-user-writable /usr/local/libexec/superwhisper/ install location.
 
-    The status file is ~/.superwhisper_transcriber_supervisor.json (SUP-5).
+    The installed status and log directories must be root-owned and not
+    user-writable; create them before bootstrap (SUP-5).
 -->
 <plist version="1.0">
 <dict>
@@ -39,6 +40,7 @@
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/python3</string>
+        <string>-I</string>
         <string>__REPO__/supervisor.py</string>
         <string>--label</string>
         <string>com.alex.transcriber</string>
@@ -51,7 +53,7 @@
         <string>--pause-sentinel</string>
         <string>__HOME__/.superwhisper_transcriber_watchdog.pause</string>
         <string>--state</string>
-        <string>__HOME__/.superwhisper_transcriber_supervisor.json</string>
+        <string>/var/db/superwhisper-transcriber/supervisor.json</string>
     </array>
 
     <key>WorkingDirectory</key>
@@ -61,10 +63,9 @@
     <dict>
         <key>PATH</key>
         <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
-        <!-- A LaunchDaemon's HOME defaults to /var/root. The supervisor reads
-             and writes the console user's files, so HOME must be the user's. -->
+        <!-- Every user data path is explicit. Never use user HOME as root. -->
         <key>HOME</key>
-        <string>__HOME__</string>
+        <string>/var/root</string>
     </dict>
 
     <key>StartInterval</key>
@@ -74,9 +75,9 @@
     <true/>
 
     <key>StandardOutPath</key>
-    <string>__HOME__/Library/Logs/superwhisper-transcriber/supervisor.log</string>
+    <string>/var/log/superwhisper-transcriber/supervisor.log</string>
 
     <key>StandardErrorPath</key>
-    <string>__HOME__/Library/Logs/superwhisper-transcriber/supervisor.log</string>
+    <string>/var/log/superwhisper-transcriber/supervisor.log</string>
 </dict>
 </plist>

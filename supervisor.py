@@ -44,6 +44,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -275,33 +276,47 @@ def alert_message(state: str, label: str, console_user: dict | None) -> str:
     return f"{label} is not loaded for {user}. No transcription is running."
 
 
-def notify(title: str, message: str) -> bool:
-    """Notification via osascript, text passed as argv — never interpolated (ES-2).
-
-    Failure returns False, never raises: the supervisor's observation must
-    survive a broken notification path.
-    """
+def notify(title: str, message: str, uid: int | None = None) -> bool:
+    """Deliver to the logged-in user's bootstrap namespace, never as root."""
+    command = [
+        "/usr/bin/osascript",
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 1 of argv) with title (item 2 of argv)",
+        "-e",
+        "end run",
+        message,
+        title,
+    ]
+    if os.geteuid() == 0:
+        if uid is None or uid <= 0:
+            print("supervisor: notification unavailable without a GUI user", file=sys.stderr)
+            return False
+        command = [
+            "/bin/launchctl",
+            "asuser",
+            str(uid),
+            "/usr/bin/sudo",
+            "-n",
+            "-H",
+            "-u",
+            f"#{uid}",
+            "--",
+        ] + command
     try:
         result = subprocess.run(
-            [
-                "/usr/bin/osascript",
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 1 of argv) with title (item 2 of argv)",
-                "-e",
-                "end run",
-                message,
-                title,
-            ],
+            command,
             capture_output=True,
             text=True,
             check=False,
             timeout=SUBPROCESS_TIMEOUT,
         )
+        if result.returncode:
+            print(f"supervisor: notification failed: {result.stderr.strip()}", file=sys.stderr)
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError) as error:
-        print(f"⚠️ supervisor: notification failed: {error}", file=sys.stderr)
+        print(f"supervisor: notification failed: {error}", file=sys.stderr)
         return False
 
 
@@ -316,7 +331,22 @@ def _finite_timestamp(value: object) -> float | None:
 
 def watchdog_tick_age(path: str, now: float) -> float | None:
     """Only a successful state update counts, not file mtime or a running PID."""
-    last_run = _finite_timestamp(load_state(os.path.expanduser(path)).get("last_run_at"))
+    # A system daemon consumes a user-controlled file. Never follow a symlink,
+    # block on a FIFO, or read an unbounded payload as root.
+    try:
+        fd = os.open(os.path.expanduser(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            return None
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    last_run = _finite_timestamp(payload.get("last_run_at"))
     if last_run is None or last_run > now:
         return None
     return now - last_run
@@ -454,13 +484,23 @@ def run_tick(args: argparse.Namespace) -> int:
         print(f"dry-run: would write {state_path}")
         return 0
 
+    uid = console_user["uid"] if console_user else None
+    status["notification_command_ok"] = previous.get("notification_command_ok") if decision["alerting"] else None
+    watchdog["notification_command_ok"] = (
+        prior_watchdog.get("notification_command_ok")
+        if isinstance(prior_watchdog, dict) and watchdog["alerting"]
+        else None
+    )
     if decision["notify"]:
-        notify("Transcriber supervisor", alert_message(state, args.label, console_user))
+        status["notification_command_ok"] = notify(
+            "Transcriber supervisor", alert_message(state, args.label, console_user), uid
+        )
     if watchdog_notify:
-        notify(
+        watchdog["notification_command_ok"] = notify(
             "Transcriber supervisor",
             f"{args.watchdog_label}: {watchdog['state']}; no confirmed watchdog execution. "
             "Inspect the watchdog LaunchAgent and logs.",
+            uid,
         )
     write_state(state_path, status)
     return 0
@@ -482,12 +522,24 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_MAX_AGE,
         help="heartbeat staleness threshold in seconds (SUP-2)",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--test-notification", action="store_true", help="send a clearly labelled test notification; no state writes"
+    )
+    mode.add_argument(
         "--dry-run",
         action="store_true",
         help="observe and report only; never notify or write the status file",
     )
     args = parser.parse_args(argv)
+    if args.test_notification:
+        user, error = read_console_user()
+        if error or user is None:
+            print(f"supervisor: notification test requires a GUI user: {error or 'none'}", file=sys.stderr)
+            return 3
+        ok = notify("Transcriber supervisor", "TEST: supervisor notification delivery check.", user["uid"])
+        print(f"supervisor: notification test command_ok={ok}")
+        return 0 if ok else 3
     return run_tick(args)
 
 

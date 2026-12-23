@@ -176,7 +176,9 @@ class TestRunTick:
         monkeypatch.setattr(supervisor, "probe_job_loaded", lambda uid, label: states[1])
         monkeypatch.setattr(supervisor, "heartbeat_age", lambda path, now=None: states[2])
         sent = []
-        monkeypatch.setattr(supervisor, "notify", lambda title, message: sent.append((title, message)) or True)
+        monkeypatch.setattr(
+            supervisor, "notify", lambda title, message, uid=None: sent.append((title, message)) or True
+        )
         args = [
             "--heartbeat",
             str(tmp_path / "heartbeat.json"),
@@ -232,7 +234,9 @@ class TestRunTick:
     def test_probe_failure_is_an_internal_error_without_alert(self, monkeypatch, tmp_path):
         monkeypatch.setattr(supervisor, "read_console_user", lambda: (None, "scutil failed"))
         sent = []
-        monkeypatch.setattr(supervisor, "notify", lambda title, message: sent.append((title, message)) or True)
+        monkeypatch.setattr(
+            supervisor, "notify", lambda title, message, uid=None: sent.append((title, message)) or True
+        )
         code = supervisor.main(["--heartbeat", str(tmp_path / "hb.json"), "--state", str(tmp_path / "state.json")])
         assert code == 3
         assert sent == []
@@ -274,7 +278,7 @@ class TestSupervisorTemplate:
         assert "--state" in args
         assert "com.alex.transcriber" in args
         assert any(a.endswith(".superwhisper_transcriber_heartbeat.json") for a in args)
-        assert any(a.endswith(".superwhisper_transcriber_supervisor.json") for a in args)
+        assert args[args.index("--state") + 1] == "/var/db/superwhisper-transcriber/supervisor.json"
 
     def test_uses_placeholders_not_home_paths(self):
         blob = TEMPLATE.read_text(encoding="utf-8")
@@ -388,7 +392,7 @@ class TestWatchdogObservation:
         monkeypatch.setattr(supervisor, "probe_job_loaded", lambda uid, label: loaded[label])
         monkeypatch.setattr(supervisor, "heartbeat_age", lambda path, now=None: 10.0)
         sent = []
-        monkeypatch.setattr(supervisor, "notify", lambda title, message: sent.append(message) or True)
+        monkeypatch.setattr(supervisor, "notify", lambda title, message, uid=None: sent.append(message) or True)
         now = 1000
         monkeypatch.setattr(supervisor.time, "time", lambda: now)
         wd = tmp_path / "wd.json"
@@ -415,3 +419,51 @@ class TestWatchdogObservation:
         )
         with pytest.raises(RuntimeError, match="Permission denied"):
             supervisor.probe_job_loaded(501, "watchdog")
+
+
+def test_root_notification_uses_console_user_context(monkeypatch):
+    import subprocess
+
+    calls = []
+    monkeypatch.setattr(supervisor.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        supervisor.subprocess,
+        "run",
+        lambda cmd, **kwargs: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    assert not supervisor.notify("test", "message")
+    assert not calls
+    assert supervisor.notify("test", "message", 501)
+    assert calls[0][:10] == [
+        "/bin/launchctl",
+        "asuser",
+        "501",
+        "/usr/bin/sudo",
+        "-n",
+        "-H",
+        "-u",
+        "#501",
+        "--",
+        "/usr/bin/osascript",
+    ]
+
+
+def test_watchdog_state_rejects_symlink_and_fifo(tmp_path):
+    source = tmp_path / "source.json"
+    source.write_text('{"last_run_at": 900}')
+    link = tmp_path / "link"
+    link.symlink_to(source)
+    assert supervisor.watchdog_tick_age(str(link), 1000) is None
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    assert supervisor.watchdog_tick_age(str(fifo), 1000) is None
+
+
+def test_notification_test_neither_writes_nor_probes_jobs(monkeypatch, tmp_path):
+    monkeypatch.setattr(supervisor, "read_console_user", lambda: ({"name": "alex", "uid": 501}, None))
+    sent = []
+    monkeypatch.setattr(supervisor, "notify", lambda title, message, uid: sent.append((message, uid)) or True)
+    status = tmp_path / "state.json"
+    assert supervisor.main(["--test-notification", "--state", str(status)]) == 0
+    assert len(sent) == 1 and sent[0][1] == 501 and "TEST" in sent[0][0]
+    assert not status.exists()
