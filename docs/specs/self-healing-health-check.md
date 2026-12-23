@@ -5,7 +5,7 @@
 **Project:** SuperwhisperObsidianWF
 **Implements:** ADR 0009 (heartbeat liveness signal), ADR 0010 (preflight wrapper and watchdog agent)
 
-**Implementation status:** implemented (post-mortem 26-09-07 action items #4–#10). The heartbeat writer, `health_check.py`, `preflight.sh`, the plist templates in `docs/launchd/`, and the `run_transcriber.sh` `health` verb all exist, with tests. **The watchdog agent itself was never deployed** — confirmed by the 2026-09-16 post-mortem (59 h outage); deployment is tracked as Linear LAG-682. The traceability table below maps each requirement to its verification.
+**Implementation status:** implemented (post-mortem 26-09-07 action items #4–#10). The heartbeat writer, `health_check.py`, `preflight.sh`, the plist templates in `docs/launchd/`, and the `run_transcriber.sh` `health` verb all exist, with tests. **The watchdog agent is deployed** — installed 2026-09-16 (LAG-682; see ADR 0010) and verified live on the Mini 2026-12-23 (`docs/drills/2026-12-23-lag-682-watchdog-deployment-verification.md`): loaded as `com.alex.transcriber.watchdog` with a 5-minute tick, `--notify-test` passes, and the 2026-12-20 fault-injection drill recovered a booted-out daemon in 159 s (budget 900 s). The traceability table below maps each requirement to its verification.
 
 ## Conventions
 
