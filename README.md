@@ -164,7 +164,7 @@ The preflight also refuses to start below 2 GiB free on the volume holding `$HOM
 
 The login-time agents above cannot help when nobody is logged in. After a reboot to the login window, neither `com.alex.transcriber` nor its watchdog is ever loaded, and no alert fires — the 2026-10-30 → 11-03 outage went unnoticed for 3.7 days for exactly that reason. `supervisor.py` closes the gap as a system-domain LaunchDaemon that starts at boot.
 
-It only observes; it never tries to run Superwhisper headless. Every 60 seconds it records one of four states in `~/.superwhisper_transcriber_supervisor.json`:
+It only observes; it never tries to run Superwhisper headless. Every 60 seconds it records one of four states in `/var/db/superwhisper-transcriber/supervisor.json` (installed system supervisor):
 
 | State | Meaning |
 |---|---|
@@ -173,11 +173,17 @@ It only observes; it never tries to run Superwhisper headless. Every 60 seconds 
 | `LOADED_STALE` | The job is loaded, but its heartbeat is missing or older than 10 minutes |
 | `HEALTHY` | The job is loaded and its heartbeat is fresh |
 
-Two consecutive `NO_CONSOLE_USER`/`ABSENT` checks raise one notification; it is not repeated until the state recovers. Install with root (see the template header for the TCC caveat about running a script from a protected folder):
+The same supervisor separately monitors the watchdog's GUI-domain registration and its persisted `last_run_at`. An outage after 15 minutes raises one notification and remains recorded in the nested `watchdog` status until a healthy observation. Startup, sleep and maintenance (a four-hour pause sentinel, with a six-minute resumption grace) do not trigger immediate watchdog alerts. No external gateway or Hermes integration is needed.
+
+Two consecutive `NO_CONSOLE_USER`/`ABSENT` checks raise one notification; it is not repeated until the state recovers. Install as root using an isolated system Python and a root-owned script, with explicit user input paths and root-owned status/log paths:
 
 ```bash
-# Fill in __REPO__ and __HOME__ first.
-sudo cp docs/launchd/com.alex.transcriber.supervisor.plist.template \
+# Render the template first: __REPO__=/usr/local/libexec/superwhisper,
+# __HOME__=the target user's actual home. Do not copy unrendered placeholders.
+sudo install -d -o root -g wheel -m 755 /usr/local/libexec/superwhisper \
+  /var/db/superwhisper-transcriber /var/log/superwhisper-transcriber
+sudo install -o root -g wheel -m 644 supervisor.py /usr/local/libexec/superwhisper/supervisor.py
+sudo install -o root -g wheel -m 644 <rendered-plist> \
   /Library/LaunchDaemons/com.alex.transcriber.supervisor.plist
 sudo chown root:wheel /Library/LaunchDaemons/com.alex.transcriber.supervisor.plist
 sudo chmod 644 /Library/LaunchDaemons/com.alex.transcriber.supervisor.plist
@@ -186,7 +192,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.alex.transcriber.supe
 sudo launchctl print system/com.alex.transcriber.supervisor
 ```
 
-For a one-shot observation, run `python3 supervisor.py --dry-run` (report only) or without `--dry-run` to update the status file.
+For a one-shot unprivileged observation, run `python3 supervisor.py --dry-run` (report only). Installed status and logs are under `/var/db/superwhisper-transcriber` and `/var/log/superwhisper-transcriber`. The root supervisor sends notifications in the console user's GUI context; `sudo /usr/bin/python3 -I /usr/local/libexec/superwhisper/supervisor.py --test-notification` exercises that path without changing state. A zero command exit is not proof of a visible banner; confirm it on screen. Without a GUI session, no local notification can be delivered, but the absence incident is persisted.
 
 ## License
 

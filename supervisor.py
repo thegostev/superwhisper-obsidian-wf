@@ -23,6 +23,9 @@ Two consecutive NO_CONSOLE_USER/ABSENT observations raise one notification and
 set `alerting` in the status file (SUP-3/SUP-4); the alert is not repeated until
 the episode clears (a HEALTHY or LOADED_STALE tick). The status file is the
 machine-readable record the rest of the maintenance tooling reads (SUP-5).
+An independent watchdog observation tracks job registration and the freshness
+of its persisted last_run_at, with startup/sleep/maintenance grace (SUP-8).
+No Hermes or other external agent is required.
 
 Designed to run under /usr/bin/python3 (stdlib-only, like health_check.py), so
 the supervisor's interpreter is the one Homebrew cannot break. Hence
@@ -38,8 +41,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -52,6 +57,16 @@ DEFAULT_LABEL = "com.alex.transcriber"
 DEFAULT_HEARTBEAT_PATH = "~/.superwhisper_transcriber_heartbeat.json"
 DEFAULT_STATE_PATH = "~/.superwhisper_transcriber_supervisor.json"
 DEFAULT_MAX_AGE = 600.0  # 10 min: the staleness threshold in the post-mortem recommendation
+
+# Watchdog state is separate from the daemon heartbeat. A registered periodic
+# LaunchAgent may be idle, or may repeatedly crash before persisting a tick.
+DEFAULT_WATCHDOG_LABEL = "com.alex.transcriber.watchdog"
+DEFAULT_WATCHDOG_STATE = "~/.superwhisper_transcriber_watchdog.json"
+DEFAULT_PAUSE_PATH = "~/.superwhisper_transcriber_watchdog.pause"
+WATCHDOG_MAX_AGE = 900.0
+WATCHDOG_GRACE = 360.0  # one 5-minute watchdog interval plus a supervisor tick
+SUPERVISOR_GAP = 180.0  # a missed interval/sleep or a clock adjustment
+PAUSE_TTL = 4 * 3600.0  # same contract as health_check.py; never remove sentinel
 
 SCHEMA_VERSION = 1
 ABSENCE_ALERT_THRESHOLD = 2  # SUP-3: two consecutive checks, not one, so a reboot race is not an alert
@@ -114,9 +129,8 @@ def read_console_user() -> tuple[dict | None, str | None]:
 def probe_job_loaded(uid: int, label: str) -> bool:
     """Return True when `launchctl print gui/<uid>/<label>` finds the job (SUP-2).
 
-    A non-zero exit is the normal "Could not find service" absence signal. An
-    unspawnable launchctl is an internal error, surfaced as RuntimeError so the
-    tick can exit 3 instead of misreporting the job as absent.
+    Only explicit service-not-found is absence. Permission errors or other
+    failures are internal errors, not evidence that the watchdog is unloaded.
     """
     try:
         result = subprocess.run(
@@ -128,7 +142,11 @@ def probe_job_loaded(uid: int, label: str) -> bool:
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f"launchctl print failed: {error}") from error
-    return result.returncode == 0
+    if result.returncode == 0:
+        return True
+    if "Could not find service" in result.stderr or "Could not find domain" in result.stderr:
+        return False
+    raise RuntimeError(f"launchctl print exited {result.returncode}: {result.stderr.strip()}")
 
 
 def classify(
@@ -258,34 +276,147 @@ def alert_message(state: str, label: str, console_user: dict | None) -> str:
     return f"{label} is not loaded for {user}. No transcription is running."
 
 
-def notify(title: str, message: str) -> bool:
-    """Notification via osascript, text passed as argv — never interpolated (ES-2).
-
-    Failure returns False, never raises: the supervisor's observation must
-    survive a broken notification path.
-    """
+def notify(title: str, message: str, uid: int | None = None) -> bool:
+    """Deliver to the logged-in user's bootstrap namespace, never as root."""
+    command = [
+        "/usr/bin/osascript",
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 1 of argv) with title (item 2 of argv)",
+        "-e",
+        "end run",
+        message,
+        title,
+    ]
+    if os.geteuid() == 0:
+        if uid is None or uid <= 0:
+            print("supervisor: notification unavailable without a GUI user", file=sys.stderr)
+            return False
+        command = [
+            "/bin/launchctl",
+            "asuser",
+            str(uid),
+            "/usr/bin/sudo",
+            "-n",
+            "-H",
+            "-u",
+            f"#{uid}",
+            "--",
+        ] + command
     try:
         result = subprocess.run(
-            [
-                "/usr/bin/osascript",
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 1 of argv) with title (item 2 of argv)",
-                "-e",
-                "end run",
-                message,
-                title,
-            ],
+            command,
             capture_output=True,
             text=True,
             check=False,
             timeout=SUBPROCESS_TIMEOUT,
         )
+        if result.returncode:
+            print(f"supervisor: notification failed: {result.stderr.strip()}", file=sys.stderr)
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError) as error:
-        print(f"⚠️ supervisor: notification failed: {error}", file=sys.stderr)
+        print(f"supervisor: notification failed: {error}", file=sys.stderr)
         return False
+
+
+def _finite_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return float(value) if math.isfinite(value) and value > 0 else None
+    except OverflowError:
+        return None
+
+
+def watchdog_tick_age(path: str, now: float) -> float | None:
+    """Only a successful state update counts, not file mtime or a running PID."""
+    # A system daemon consumes a user-controlled file. Never follow a symlink,
+    # block on a FIFO, or read an unbounded payload as root.
+    try:
+        fd = os.open(os.path.expanduser(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            return None
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    last_run = _finite_timestamp(payload.get("last_run_at"))
+    if last_run is None or last_run > now:
+        return None
+    return now - last_run
+
+
+def watchdog_paused(path: str, now: float) -> bool:
+    """Honor the watchdog's four-hour sentinel without mutating it."""
+    try:
+        return now - Path(path).expanduser().stat().st_mtime <= PAUSE_TTL
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # same conservative policy as health_check.py
+
+
+def decide_watchdog(
+    previous: dict,
+    uid: int | None,
+    loaded: bool | None,
+    age: float | None,
+    paused: bool,
+    now: float,
+) -> dict:
+    """Independent incident state; missing/stale evidence never counts as recovery."""
+    last_observed = _finite_timestamp(previous.get("observed_epoch"))
+    continuous = (
+        last_observed is not None
+        and 0 <= now - last_observed <= SUPERVISOR_GAP
+        and previous.get("console_uid") == uid
+        and previous.get("state") not in {"PAUSED", "NO_CONSOLE_USER"}
+    )
+    grace_until = _finite_timestamp(previous.get("grace_until")) if continuous else None
+    if not continuous:
+        grace_until = now + WATCHDOG_GRACE
+    bad_since = _finite_timestamp(previous.get("bad_since")) if continuous else None
+    was_alerting = bool(previous.get("alerting"))
+    if uid is None:
+        state = "NO_CONSOLE_USER"
+    elif paused:
+        state = "PAUSED"
+    elif not loaded:
+        state = "ABSENT"
+    elif age is None:
+        state = "NO_VALID_TICK"
+    elif age >= WATCHDOG_MAX_AGE:
+        state = "STALE"
+    else:
+        state = "HEALTHY"
+
+    failing = state in {"ABSENT", "NO_VALID_TICK", "STALE"}
+    if failing and bad_since is None:
+        bad_since = now
+    if not failing:
+        bad_since = None
+    # A stale timestamp already proves elapsed time; missing evidence and
+    # registration absence need 15 minutes of continuous observation.
+    overdue = state == "STALE" or (bad_since is not None and now - bad_since >= WATCHDOG_MAX_AGE)
+    notify_now = failing and overdue and now >= (grace_until or 0) and not was_alerting
+    return {
+        "state": state,
+        "console_uid": uid,
+        "job_loaded": loaded,
+        "last_run_age_seconds": age,
+        "observed_epoch": now,
+        "grace_until": grace_until,
+        "bad_since": bad_since,
+        "alerting": state != "HEALTHY" and (was_alerting or notify_now),
+        "last_alert_at": _iso(now) if notify_now else previous.get("last_alert_at"),
+        "notify": notify_now,
+    }
 
 
 def run_tick(args: argparse.Namespace) -> int:
@@ -296,9 +427,11 @@ def run_tick(args: argparse.Namespace) -> int:
         return 3
 
     job_loaded: bool | None = None
+    watchdog_loaded: bool | None = None
     if console_user is not None:
         try:
             job_loaded = probe_job_loaded(console_user["uid"], args.label)
+            watchdog_loaded = probe_job_loaded(console_user["uid"], args.watchdog_label)
         except RuntimeError as probe_error:
             print(f"internal error: {probe_error}", file=sys.stderr)
             return 3
@@ -307,7 +440,19 @@ def run_tick(args: argparse.Namespace) -> int:
     state = classify(console_user, bool(job_loaded), age, args.max_age)
     now = time.time()
     state_path = os.path.expanduser(args.state)
-    decision = decide_absence(load_state(state_path), state, now)
+    previous = load_state(state_path)
+    decision = decide_absence(previous, state, now)
+    prior_watchdog = previous.get("watchdog")
+    watchdog = decide_watchdog(
+        prior_watchdog if isinstance(prior_watchdog, dict) else {},
+        console_user["uid"] if console_user else None,
+        watchdog_loaded,
+        watchdog_tick_age(args.watchdog_state, now) if console_user else None,
+        watchdog_paused(args.pause_sentinel, now),
+        now,
+    )
+    watchdog_notify = watchdog.pop("notify")
+    watchdog["label"] = args.watchdog_label
     status = build_status(
         state=state,
         label=args.label,
@@ -318,6 +463,8 @@ def run_tick(args: argparse.Namespace) -> int:
         now=now,
     )
 
+    status["watchdog"] = watchdog
+
     console = f"{console_user['name']}({console_user['uid']})" if console_user else "none"
     print(
         f"supervisor: state={state} console={console} job_loaded={job_loaded} "
@@ -325,14 +472,36 @@ def run_tick(args: argparse.Namespace) -> int:
         f"alerting={str(decision['alerting']).lower()} observed_at={status['observed_at']}"
     )
 
+    print(
+        f"supervisor: watchdog={watchdog['state']} loaded={watchdog_loaded} "
+        f"last_run_age={watchdog['last_run_age_seconds']} alerting={watchdog['alerting']}"
+    )
     if args.dry_run:
+        if watchdog_notify:
+            print("dry-run: would send watchdog failure notification")
         if decision["notify"]:
             print("dry-run: would send absence notification")
         print(f"dry-run: would write {state_path}")
         return 0
 
+    uid = console_user["uid"] if console_user else None
+    status["notification_command_ok"] = previous.get("notification_command_ok") if decision["alerting"] else None
+    watchdog["notification_command_ok"] = (
+        prior_watchdog.get("notification_command_ok")
+        if isinstance(prior_watchdog, dict) and watchdog["alerting"]
+        else None
+    )
     if decision["notify"]:
-        notify("Transcriber supervisor", alert_message(state, args.label, console_user))
+        status["notification_command_ok"] = notify(
+            "Transcriber supervisor", alert_message(state, args.label, console_user), uid
+        )
+    if watchdog_notify:
+        watchdog["notification_command_ok"] = notify(
+            "Transcriber supervisor",
+            f"{args.watchdog_label}: {watchdog['state']}; no confirmed watchdog execution. "
+            "Inspect the watchdog LaunchAgent and logs.",
+            uid,
+        )
     write_state(state_path, status)
     return 0
 
@@ -344,18 +513,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--label", default=DEFAULT_LABEL, help="GUI-domain label to observe")
     parser.add_argument("--heartbeat", default=DEFAULT_HEARTBEAT_PATH, help="heartbeat file path (SUP-2)")
     parser.add_argument("--state", default=DEFAULT_STATE_PATH, help="status file path (SUP-5)")
+    parser.add_argument("--watchdog-label", default=DEFAULT_WATCHDOG_LABEL)
+    parser.add_argument("--watchdog-state", default=DEFAULT_WATCHDOG_STATE)
+    parser.add_argument("--pause-sentinel", default=DEFAULT_PAUSE_PATH)
     parser.add_argument(
         "--max-age",
         type=float,
         default=DEFAULT_MAX_AGE,
         help="heartbeat staleness threshold in seconds (SUP-2)",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--test-notification", action="store_true", help="send a clearly labelled test notification; no state writes"
+    )
+    mode.add_argument(
         "--dry-run",
         action="store_true",
         help="observe and report only; never notify or write the status file",
     )
     args = parser.parse_args(argv)
+    if args.test_notification:
+        user, error = read_console_user()
+        if error or user is None:
+            print(f"supervisor: notification test requires a GUI user: {error or 'none'}", file=sys.stderr)
+            return 3
+        ok = notify("Transcriber supervisor", "TEST: supervisor notification delivery check.", user["uid"])
+        print(f"supervisor: notification test command_ok={ok}")
+        return 0 if ok else 3
     return run_tick(args)
 
 
