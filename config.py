@@ -134,6 +134,16 @@ SUPERWHISPER_RELAUNCH_COOLDOWN: float = _cfg.get("superwhisper_relaunch_cooldown
 # instead of SUPERWHISPER_TIMEOUT - the LAG-802 fast-fail budget, not a 1 h
 # burn per attempt against a dead Superwhisper. 0 (or less) disables pricing.
 DEPENDENCY_DOWN_ATTEMPT_TIMEOUT: float = _cfg.get("dependency_down_attempt_timeout", 600)
+# Execution time budgets (LAG-917): a single bad input must not starve the
+# queue. per_attempt_budget_s caps one attempt's wait unless proof of life (an
+# in-flight LLM pass on the recording) lifts it to SUPERWHISPER_TIMEOUT, so a
+# long meeting still gets the full budget while a hung file does not. A value
+# <= 0 disables the per-attempt cap.
+PER_ATTEMPT_BUDGET_S: float = _cfg.get("per_attempt_budget_s", 1800)
+# per_cycle_budget_s bounds one scan cycle's total processing time: once spent,
+# the remaining files are deferred to the next cycle instead of extending the
+# burn. A value <= 0 disables the per-cycle cap.
+PER_CYCLE_BUDGET_S: float = _cfg.get("per_cycle_budget_s", 1800)
 SUPERWHISPER_RECORDINGS_DIR: str = _cfg["superwhisper_recordings_dir"]
 SUPERWHISPER_POLL_INTERVAL: int = _cfg.get("superwhisper_poll_interval", 3)
 

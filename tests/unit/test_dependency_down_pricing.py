@@ -79,6 +79,9 @@ def clock():
 @pytest.fixture(autouse=True)
 def budgets(monkeypatch, skip_media_preflight):
     monkeypatch.setattr(pipeline, "SUPERWHISPER_TIMEOUT", _FULL)
+    # LAG-917: pin the per-attempt cap to the old full budget so the CB-22/CB-24
+    # expectations below stay meaningful (no flag -> 3600 s, flag -> 600 s).
+    monkeypatch.setattr(pipeline, "PER_ATTEMPT_BUDGET_S", _FULL)
     monkeypatch.setattr(pipeline, "DEPENDENCY_DOWN_ATTEMPT_TIMEOUT", _FAST)
 
 

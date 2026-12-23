@@ -19,6 +19,7 @@ from config import (
     ICLOUD_PREFLIGHT_ENABLED,
     MAX_FILES_PER_CYCLE,
     MAX_RETRIES,
+    PER_CYCLE_BUDGET_S,
     SCAN_DAYS_BACK,
     SCAN_INTERVAL,
     STATE_FILE,
@@ -228,6 +229,9 @@ def discover_audio_files(watch_folder, state, transcript_index):
 
 
 def run_scan_cycle(state, transcript_index, cycle_number):
+    # LAG-917: the per-cycle budget runs from cycle start, so discovery and
+    # preflight time count toward the burn this cycle is allowed to spend.
+    cycle_started = time.time()
     # HB-1: at least one heartbeat attempt per scan cycle. The throttle (15 s)
     # may suppress the file write; the 30 s scan interval keeps the file fresh.
     write_heartbeat(
@@ -254,10 +258,24 @@ def run_scan_cycle(state, transcript_index, cycle_number):
     )
 
     success_count = 0
+    processed_count = 0
+    deferred_count = 0
     for i, (audio_path, timestamp) in enumerate(new_files, 1):
+        # LAG-917: once the cycle budget is spent, defer every remaining file.
+        # They get no state record, so discovery re-queues them next cycle;
+        # records for files already handled are untouched.
+        if PER_CYCLE_BUDGET_S > 0 and (time.time() - cycle_started) >= PER_CYCLE_BUDGET_S:
+            deferred_count = len(new_files) - i + 1
+            print(
+                f"   ⏳ Cycle budget {PER_CYCLE_BUDGET_S:g}s reached — deferring {deferred_count} file(s) to the next cycle",
+                flush=True,
+            )
+            break
+
         print(f"\n📂 [{i}/{len(new_files)}] {Path(audio_path).parent.name}/{Path(audio_path).name}", flush=True)
 
         success, category = process_audio(audio_path, timestamp, state)
+        processed_count += 1
 
         success_count += success
         if success:
@@ -267,8 +285,9 @@ def run_scan_cycle(state, transcript_index, cycle_number):
             print(f"   ⏸️  Pausing {DELAY_BETWEEN_FILES}s before next file...", flush=True)
             time.sleep(DELAY_BETWEEN_FILES)
 
+    failed_count = processed_count - success_count
     print(
-        f"\n{'=' * 50}\nCycle {cycle_number} complete: {success_count} succeeded, {len(new_files) - success_count} failed\n{'=' * 50}",
+        f"\n{'=' * 50}\nCycle {cycle_number} complete: {success_count} succeeded, {failed_count} failed, {deferred_count} deferred\n{'=' * 50}",
         flush=True,
     )
 

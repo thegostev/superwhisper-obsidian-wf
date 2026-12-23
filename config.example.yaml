@@ -102,6 +102,14 @@ circuit_breaker_notify_cooldown: 3600.0 # seconds between dependency_down pages
 dependency_down_attempt_timeout: 600    # LAG-803: per-attempt wait cap (s) while dependency_down
                                         # is set, instead of superwhisper_timeout (0 disables)
 
+# Execution time budgets (LAG-917): a single bad input must not starve the queue.
+# per_attempt_budget_s caps one attempt's wait; an in-flight LLM pass (proof of
+# life) lifts it to superwhisper_timeout so a long meeting still completes.
+# per_cycle_budget_s is the total processing time one scan cycle may spend before
+# deferring the remaining files to the next cycle. <= 0 disables that cap.
+per_attempt_budget_s: 1800
+per_cycle_budget_s: 1800
+
 # iCloud placeholder preflight (LAG-813): before each scan, run `brctl download`
 # on `.<name>.m4a.icloud` stubs in the scan window so recordings still sitting
 # in iCloud get downloaded instead of staying invisible to the daemon.
