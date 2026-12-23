@@ -111,9 +111,37 @@ The machine-specific config keys — watch folder, vault folders, mode key — s
 | `./run_transcriber.sh maintenance-end` | Finish `launchctl` maintenance: remove the pause sentinel, bootstrap the daemon, wait up to 60 s for a fresh heartbeat. Exit 0 means PASS |
 | `./preflight.sh availability` | Assert the availability contract: exit 0 = console session + daemon job loaded, 20 = no console user, 21 = job not loaded |
 | `./preflight.sh disk-space` | Assert the free-space floor: exit 0 = at least 2 GiB free (or unreadable), 30 = below the floor. Recovery: `docs/runbooks/enospc.md` |
+| `./scripts/verify_service.sh` | End-to-end health check after a reboot or deploy: plist lint, availability, live daemon PID, heartbeat, state, pending backlog, Superwhisper, recordings, output roots, and disk floor. Read-only; exit 0 = healthy, 10–19 = first failed check (table below) |
 | `./run_transcriber.sh catchup [days]` | Process recordings the service missed — default 7 days, including recordings already marked permanently failed. Back up your vault before running this against a large backlog |
 | `./run_transcriber.sh catchup-preview [days]` | Run catchup without processing files |
 | `./run_transcriber.sh cleanup-recordings` | Preview deletion of expired consumed and orphan session dirs (dry run; add `--apply` to delete) |
+
+## End-to-end health check
+
+After a reboot, deploy, or suspected outage, run one command:
+
+```bash
+./scripts/verify_service.sh
+echo $?   # 0 = healthy; 10–19 = the first failed check
+```
+
+The checker is read-only: it never writes, moves, or deletes files. It runs the checks in the order below and stops at the first failure, printing a diagnostic line and one `REMEDIATION:` line. A healthy host prints a single one-line summary starting with `OK:`.
+
+| Exit | Check failed | Remediation |
+|---|---|---|
+| 0 | Healthy — one-line summary | None. |
+| 10 | Installed daemon plist missing or `plutil -lint` failed | Reinstall the daemon plist from `docs/launchd/com.alex.transcriber.plist.template`, then run `plutil -lint` on it. |
+| 11 | Availability contract unmet (`preflight.sh availability` exits 20 or 21): no console user or daemon job not loaded | Log in at the Mac's console (not over SSH) and bootstrap the LaunchAgent (`launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/com.alex.transcriber.plist`); re-run `./preflight.sh availability`. |
+| 12 | Job loaded but not running, or its recorded PID is dead | Restart the daemon: `launchctl kickstart -k gui/<uid>/com.alex.transcriber`, then re-run `./scripts/verify_service.sh`. |
+| 13 | Heartbeat missing, unreadable, stale, unknown schema, or `phase: "fatal"` | Check the daemon log and restart it: `launchctl kickstart -k gui/<uid>/com.alex.transcriber`; if the heartbeat is fatal, fix the named error first. |
+| 14 | State file missing, unreadable, corrupt JSON, or `processed` is not an object | Restore the state file from a known-good backup or remove the corrupt file and let the daemon rebuild it; check disk space first. |
+| 15 | `osascript` reports Superwhisper is not running | Launch Superwhisper: `open -a Superwhisper`, confirm it is running, then re-run `./scripts/verify_service.sh`. |
+| 16 | Superwhisper recordings directory missing or unreadable | Ensure `~/Documents/superwhisper/recordings` exists and is readable: start Superwhisper once, check iCloud sync, and grant Full Disk Access to the terminal. |
+| 17 | A configured output root is not writable (resolved through its nearest existing ancestor) | Make the named root writable (create it or `chmod`/`chown` its nearest existing ancestor), then re-run `./scripts/verify_service.sh`. |
+| 18 | Free space below the `preflight.sh disk-space` floor (preflight exit 30) | Free space with `./run_transcriber.sh cleanup-recordings --apply`; see `docs/runbooks/enospc.md`. |
+| 19 | Heartbeat `oldest_pending_age_h` exceeds the backlog threshold (default 120 h) | Drain the pending backlog: check the daemon log and run `./run_transcriber.sh catchup` if needed. |
+
+The paths and thresholds are environment-overridable for tests and non-default layouts (`VERIFY_PLIST`, `VERIFY_HEARTBEAT`, `VERIFY_STATE`, `VERIFY_RECORDINGS_DIR`, `VERIFY_OUTPUT_ROOTS`, `VERIFY_HEARTBEAT_MAX_AGE_S`, `VERIFY_BACKLOG_MAX_AGE_H`; see the script header for the full list).
 
 ## Start on login (optional)
 
