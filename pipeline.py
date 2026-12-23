@@ -25,6 +25,7 @@ from config import (
     HEARTBEAT_FILE,
     MAX_RETRIES,
     MIN_AUDIO_DURATION_S,
+    PER_ATTEMPT_BUDGET_S,
     STATE_FILE,
     SUPERWHISPER_ACCEPT_TIMEOUT,
     SUPERWHISPER_AUTO_RELAUNCH,
@@ -594,6 +595,7 @@ def write_heartbeat(
     disk, disk_error = _disk_snapshot_or_unknown(now=now)  # DS-6: schema v2 disk telemetry
     if disk_error is not None:
         _log_telemetry_event("heartbeat_disk_failed", now, error=disk_error)
+    in_flight = _in_flight_payload(now)  # HB-13 / LAG-917
     payload = {
         "schema": HEARTBEAT_SCHEMA_VERSION,
         "pid": os.getpid(),
@@ -606,7 +608,12 @@ def write_heartbeat(
         "failed_permanent": _heartbeat_context["failed_permanent"],
         "dependency_down": _heartbeat_dependency_down,  # CB-6
         "last_outcome": _heartbeat_last_outcome,  # CB-13
-        "in_flight": _in_flight_payload(now),  # HB-13
+        "in_flight": in_flight,  # HB-13
+        # LAG-917: top-level mirror of in_flight.elapsed_s (whole seconds), null
+        # between attempts. Additive within schema v2, so older readers are
+        # unaffected; a reader that only wants the elapsed time need not parse
+        # the nested object.
+        "in_flight_elapsed_s": in_flight["elapsed_s"] if in_flight is not None else None,
         "icloud_placeholders": _heartbeat_icloud_placeholders,  # HB-14
         "icloud_downloads_requested": _heartbeat_icloud_downloads_requested,  # IC-5
         "last_gap_s": _heartbeat_last_gap_s,  # LAG-908
@@ -1627,15 +1634,45 @@ def classify_outcome(error: BaseException) -> str:
     return OUTCOME_TRANSIENT
 
 
-def attempt_timeout_budget(state: dict) -> float:
-    """CB-22 (LAG-803): the wait budget for the next attempt.
+def _price_attempt_budget(state: dict) -> tuple[float, str]:
+    """LAG-917 / CB-22: the next attempt's wait budget and which ceiling set it.
 
-    While the circuit breaker's ``dependency_down`` flag is up, an attempt is
-    priced at the fast-fail budget (DEPENDENCY_DOWN_ATTEMPT_TIMEOUT, default
-    600 s) instead of SUPERWHISPER_TIMEOUT - never longer than the full budget.
-    No flag (or pricing disabled with a budget <= 0) leaves the full budget.
-    The flag clears on the first completion (CB-3), so the attempt after a
-    success is priced at the full budget again (CB-23). Pure: reads state only.
+    Ceilings apply in order, the smallest winning:
+      - SUPERWHISPER_TIMEOUT (the full budget);
+      - PER_ATTEMPT_BUDGET_S (LAG-917, default 1800 s) unless <= 0;
+      - DEPENDENCY_DOWN_ATTEMPT_TIMEOUT (CB-22, default 600 s) only while the
+        circuit breaker's ``dependency_down`` flag is up (and > 0).
+
+    The per-attempt cap's proof-of-life exemption lives in the wait itself
+    (CB-24): an in-flight LLM pass on our recording lifts the deadline to
+    SUPERWHISPER_TIMEOUT, so a genuine long meeting is never cut short.
+
+    Returns:
+        ``(budget_seconds, reason)`` where ``reason`` is "full",
+        "per_attempt_budget", or "dependency_down".
+    """
+    budget = float(SUPERWHISPER_TIMEOUT)
+    reason = "full"
+    if 0 < PER_ATTEMPT_BUDGET_S < budget:
+        budget = float(PER_ATTEMPT_BUDGET_S)
+        reason = "per_attempt_budget"
+    if state.get("circuit_breaker", {}).get("dependency_down") and 0 < DEPENDENCY_DOWN_ATTEMPT_TIMEOUT < budget:
+        budget = float(DEPENDENCY_DOWN_ATTEMPT_TIMEOUT)
+        reason = "dependency_down"
+    return budget, reason
+
+
+def attempt_timeout_budget(state: dict) -> float:
+    """CB-22 (LAG-803) / LAG-917: the wait budget for the next attempt.
+
+    An attempt is capped at PER_ATTEMPT_BUDGET_S (default 1800 s) so a single
+    hung input cannot burn SUPERWHISPER_TIMEOUT (3600 s) per attempt and starve
+    the queue. While the circuit breaker's ``dependency_down`` flag is up, the
+    smaller fast-fail budget (DEPENDENCY_DOWN_ATTEMPT_TIMEOUT, default 600 s)
+    wins. A non-positive cap disables that ceiling. Never longer than the full
+    budget. The flag clears on the first completion (CB-3), so the attempt
+    after a success is priced at the full budget again (CB-23). Pure: reads
+    state only.
 
     Args:
         state: The pipeline state dict (reads the ``circuit_breaker`` sub-dict).
@@ -1643,9 +1680,7 @@ def attempt_timeout_budget(state: dict) -> float:
     Returns:
         The per-attempt wait budget in seconds.
     """
-    if not state.get("circuit_breaker", {}).get("dependency_down") or DEPENDENCY_DOWN_ATTEMPT_TIMEOUT <= 0:
-        return SUPERWHISPER_TIMEOUT
-    return min(SUPERWHISPER_TIMEOUT, DEPENDENCY_DOWN_ATTEMPT_TIMEOUT)
+    return _price_attempt_budget(state)[0]
 
 
 def _compose_breaker_notification(state: dict) -> str:
@@ -2074,10 +2109,15 @@ def process_audio(file_path: str, timestamp, state: dict) -> tuple[bool, str | N
     previous = processed.get(file_path)
     previous_recovery = (previous or {}).get("recovery")  # LAG-805: carried for _recovery_for_record
     attempts = (previous or {}).get("attempts", 0) + 1  # CB-21: this attempt's number
-    budget = attempt_timeout_budget(state)  # CB-22: fast-fail pricing while dependency_down
-    if budget < SUPERWHISPER_TIMEOUT:
+    budget, price = _price_attempt_budget(state)  # CB-22 / LAG-917: which ceiling priced this attempt
+    if price == "dependency_down":
         print(
-            f"   ⚡ dependency_down: attempt priced at {budget}s fast-fail budget (full: {SUPERWHISPER_TIMEOUT}s)",
+            f"   ⚡ dependency_down: attempt priced at {budget:g}s fast-fail budget (full: {SUPERWHISPER_TIMEOUT}s)",
+            flush=True,
+        )
+    elif price == "per_attempt_budget":
+        print(
+            f"   ⏱️  attempt priced at {budget:g}s per-attempt budget (full: {SUPERWHISPER_TIMEOUT}s)",
             flush=True,
         )
     started = time.time()

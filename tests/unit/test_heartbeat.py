@@ -11,6 +11,7 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -41,6 +42,7 @@ def fresh_writer_state():
     pipeline._heartbeat_last_gap_s = None  # LAG-908 startup-gap cache
     pipeline._heartbeat_pending_count = None  # HB-16 (LAG-915) pending-horizon caches
     pipeline._heartbeat_oldest_pending_age_h = None
+    pipeline._heartbeat_in_flight = None  # HB-13 / LAG-917
     yield
 
 
@@ -281,3 +283,48 @@ class TestDaemonEntryPointDeclaresItself:
         for module in ("ondemand_transcribe.py", "redrive_ops.py", "salvage_ops.py", "reclassify_and_fix.py"):
             source = (PROJECT_DIR / module).read_text(encoding="utf-8")
             assert 'set_heartbeat_writer("daemon")' not in source, module
+
+
+class TestInFlightElapsed:
+    """LAG-917: top-level ``in_flight_elapsed_s`` mirrors ``in_flight.elapsed_s``.
+
+    Whole seconds since the current process_audio attempt started, or null
+    between attempts. Additive within schema v2, so older readers are unaffected.
+    """
+
+    def test_null_between_attempts(self, heartbeat_path):
+        pipeline.write_heartbeat("scanning", force=True)
+        payload = read_heartbeat(heartbeat_path)
+        assert payload["in_flight"] is None
+        assert payload["in_flight_elapsed_s"] is None
+
+    def test_matches_in_flight_elapsed_within_one_second_of_wall_clock(self, heartbeat_path):
+        pipeline._heartbeat_in_flight = {"path": "/tmp/a.m4a", "attempt": 2, "started": 1_000.0}
+        with patch("pipeline.time.time", return_value=1_270.9):
+            pipeline.write_heartbeat("processing", force=True)
+        payload = read_heartbeat(heartbeat_path)
+        assert payload["in_flight_elapsed_s"] == payload["in_flight"]["elapsed_s"] == 270
+        assert abs(payload["in_flight_elapsed_s"] - (1_270.9 - 1_000.0)) <= 1
+
+    def test_grows_with_wall_clock(self, heartbeat_path):
+        pipeline._heartbeat_in_flight = {"path": "/tmp/a.m4a", "attempt": 1, "started": 1_000.0}
+        for now, expected in [(1_045.2, 45), (1_302.7, 302)]:
+            with patch("pipeline.time.time", return_value=now):
+                pipeline.write_heartbeat("processing", force=True)
+            assert read_heartbeat(heartbeat_path)["in_flight_elapsed_s"] == expected
+
+    def test_returns_to_null_when_the_attempt_ends(self, heartbeat_path):
+        pipeline._heartbeat_in_flight = {"path": "/tmp/a.m4a", "attempt": 1, "started": 1_000.0}
+        with patch("pipeline.time.time", return_value=1_010.0):
+            pipeline.write_heartbeat("processing", force=True)
+        pipeline._heartbeat_in_flight = None
+        with patch("pipeline.time.time", return_value=1_020.0):
+            pipeline.write_heartbeat("scanning", force=True)
+        assert read_heartbeat(heartbeat_path)["in_flight_elapsed_s"] is None
+
+    def test_field_is_additive_and_schema_stays_v2(self, heartbeat_path):
+        pipeline.write_heartbeat("scanning", force=True)
+        payload = read_heartbeat(heartbeat_path)
+        assert payload["schema"] == pipeline.HEARTBEAT_SCHEMA_VERSION == 2
+        assert "in_flight_elapsed_s" in payload
+        assert "in_flight" in payload
